@@ -1,0 +1,1 @@
+{"description":"Catalogo TVCine+ Estreias para Stremio/Nuvio/Arvio","engines":{"node":">=18"},"main":"server.js","name":"tvcine-plus","scripts":{"start":"node server.js"},"version":"0.1.0"}
