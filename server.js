@@ -16,7 +16,7 @@ let cache = { at: 0, items: [] };
 let inflight = null;
 
 const manifest = {
-  id: 'org.tvcine.plus.estreias', version: '0.1.1', name: 'TVCine+',
+  id: 'org.tvcine.plus.estreias', version: '0.1.2', name: 'TVCine+',
   description: 'Estreias e novidades dos Canais TVCine / TVCine+, atualizado automaticamente',
   resources: ['catalog', 'meta'], types: ['movie', 'series'],
   idPrefixes: ['tt', 'tvcine:'],
@@ -107,11 +107,18 @@ async function tmdbImdb(item) {
   if (!key) return null;
   try {
     const kind = item.type === 'series' ? 'tv' : 'movie';
-    const q = encodeURIComponent(item.title.replace(/\s*\(.*\)\s*$/, ''));
+    // "A Culpa T1" / "O Poder da Justiça (2025) T2": season suffix and
+    // year in the title broke every series TMDB search (0/16 mapped).
+    const clean = item.title.replace(/\s+T\d+\s*$/i, '').replace(/\s*\(\d{4}\)\s*$/, '').trim();
+    const q = encodeURIComponent(clean);
     const yr = item.year ? (kind === 'movie' ? `&year=${item.year}` : `&first_air_date_year=${item.year}`) : '';
-    const r = await fetch(`https://api.themoviedb.org/3/search/${kind}?api_key=${key}&query=${q}${yr}&language=pt-PT`, { signal: AbortSignal.timeout(8000) });
+    let r = await fetch(`https://api.themoviedb.org/3/search/${kind}?api_key=${key}&query=${q}${yr}&language=pt-PT`, { signal: AbortSignal.timeout(8000) });
     if (!r.ok) return null;
-    const hit = ((await r.json()).results || [])[0];
+    let hit = ((await r.json()).results || [])[0];
+    if (!hit && yr) { // year may be the season year, not first-air year
+      r = await fetch(`https://api.themoviedb.org/3/search/${kind}?api_key=${key}&query=${q}&language=pt-PT`, { signal: AbortSignal.timeout(8000) });
+      if (r.ok) hit = ((await r.json()).results || [])[0];
+    }
     if (!hit) return null;
     const r2 = await fetch(`https://api.themoviedb.org/3/${kind}/${hit.id}/external_ids?api_key=${key}`, { signal: AbortSignal.timeout(8000) });
     const imdb = r2.ok ? (await r2.json()).imdb_id : null;
@@ -197,6 +204,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const send = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': code === 200 ? 'public, max-age=300, stale-while-revalidate=3600' : 'no-store' }); res.end(JSON.stringify(body)); };
   try {
+    if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,HEAD,OPTIONS', 'Access-Control-Allow-Headers': '*' }); return res.end(); }
     if (url.pathname === '/' || url.pathname === '/health')
       return send(200, { ok: true, service: 'TVCine+', items: cache.items.length,
         updatedAt: cache.at ? new Date(cache.at).toISOString() : null,
