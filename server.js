@@ -13,9 +13,10 @@ const SITE = 'https://www.tvcine.pt';
 const TTL = 12 * 60 * 60 * 1000;
 const MAX_ITEMS = 100;
 let cache = { at: 0, items: [] };
+let inflight = null;
 
 const manifest = {
-  id: 'org.tvcine.plus.estreias', version: '0.1.0', name: 'TVCine+',
+  id: 'org.tvcine.plus.estreias', version: '0.1.1', name: 'TVCine+',
   description: 'Estreias e novidades dos Canais TVCine / TVCine+, atualizado automaticamente',
   resources: ['catalog', 'meta'], types: ['movie', 'series'],
   idPrefixes: ['tt', 'tvcine:'],
@@ -41,7 +42,7 @@ const metaTag = (html, prop) => {
 const HEADERS = { 'User-Agent': 'Mozilla/5.0 (compatible; TVCinePlusEstreias/0.1)', 'Accept-Language': 'pt-PT' };
 
 async function getText(url) {
-  const r = await fetch(url, { headers: HEADERS });
+  const r = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(12000) });
   if (!r.ok) throw new Error(url + ' -> ' + r.status);
   return r.text();
 }
@@ -52,13 +53,19 @@ async function getText(url) {
 async function discover() {
   const entries = [];
   const seen = new Set();
-  const add = e => { if (e.slug && !seen.has(e.slug)) { seen.add(e.slug); entries.push(e); } };
-  try {
-    const home = await getText(SITE + '/');
-    for (const m of home.matchAll(/\/filmes-e-series\/([a-z0-9\-]+)/gi))
-      add({ slug: m[1], highlight: true });
-  } catch (e) { console.log('home', e.message); }
-  const listing = await getText(SITE + '/filmes-e-series');
+  const bySlug = new Map();
+  const add = e => {
+    if (!e.slug) return;
+    const prev = bySlug.get(e.slug);
+    if (prev) { if (!prev.title && e.title) prev.title = e.title; if (!prev.poster && e.poster) prev.poster = e.poster; return; }
+    seen.add(e.slug); bySlug.set(e.slug, e); entries.push(e);
+  };
+  const [home, listing] = await Promise.all([
+    getText(SITE + '/').catch(e => { console.log('home', e.message); return ''; }),
+    getText(SITE + '/filmes-e-series'),
+  ]);
+  for (const m of home.matchAll(/\/filmes-e-series\/([a-z0-9\-]+)/gi))
+    add({ slug: m[1], highlight: true });
   for (const m of listing.matchAll(/href="\/filmes-e-series\/([a-z0-9\-]+)"[^>]*>\s*<img[^>]+data-src="([^"]+)"[^>]*>\s*<p[^>]*>\s*([^<]+)/gi))
     add({ slug: m[1], poster: decode(m[2]), title: decode(m[3]).replace(/\s+/g, ' ').trim() });
   for (const m of listing.matchAll(/\/filmes-e-series\/([a-z0-9\-]+)/gi))
@@ -102,11 +109,11 @@ async function tmdbImdb(item) {
     const kind = item.type === 'series' ? 'tv' : 'movie';
     const q = encodeURIComponent(item.title.replace(/\s*\(.*\)\s*$/, ''));
     const yr = item.year ? (kind === 'movie' ? `&year=${item.year}` : `&first_air_date_year=${item.year}`) : '';
-    const r = await fetch(`https://api.themoviedb.org/3/search/${kind}?api_key=${key}&query=${q}${yr}&language=pt-PT`);
+    const r = await fetch(`https://api.themoviedb.org/3/search/${kind}?api_key=${key}&query=${q}${yr}&language=pt-PT`, { signal: AbortSignal.timeout(8000) });
     if (!r.ok) return null;
     const hit = ((await r.json()).results || [])[0];
     if (!hit) return null;
-    const r2 = await fetch(`https://api.themoviedb.org/3/${kind}/${hit.id}/external_ids?api_key=${key}`);
+    const r2 = await fetch(`https://api.themoviedb.org/3/${kind}/${hit.id}/external_ids?api_key=${key}`, { signal: AbortSignal.timeout(8000) });
     const imdb = r2.ok ? (await r2.json()).imdb_id : null;
     return { imdb: imdb || null,
       poster: hit.poster_path ? 'https://image.tmdb.org/t/p/w500' + hit.poster_path : null,
@@ -124,9 +131,35 @@ async function pool(jobs, size, fn) {
 }
 
 async function loadItems() {
-  if (Date.now() - cache.at < TTL && cache.items.length) return cache.items;
+  // Serve stale cache instantly, refresh in background; share one in-flight load
+  // (warmup + first catalog request used to scrape all 100 pages twice).
+  if (cache.items.length) {
+    if (Date.now() - cache.at >= TTL && !inflight)
+      refreshItems().catch(e => console.log('refresh', e.message));
+    return cache.items;
+  }
+  const p = refreshItems();
+  // Don't wait for full enrichment: return as soon as the provisional
+  // listing catalog exists (enrichment keeps running in background).
+  while (!cache.items.length && inflight) await new Promise(r => setTimeout(r, 100));
+  if (cache.items.length) return cache.items;
+  return p;
+}
+function refreshItems() {
+  if (inflight) return inflight;
+  inflight = doLoadItems().finally(() => { inflight = null; });
+  return inflight;
+}
+async function doLoadItems() {
   const entries = await discover();
-  const pages = await pool(entries, 10, async entry => {
+  // Phase 1: serve the listing (title+poster) immediately instead of making
+  // the first catalog wait ~13s for 100 page fetches; enrichment swaps in.
+  const provisional = entries.filter(e => e.title).map(e => ({
+    slug: e.slug, title: e.title, poster: e.poster, highlight: e.highlight,
+    type: /-t\d+($|-)/.test(e.slug) ? 'series' : 'movie', id: 'tvcine:' + e.slug,
+  }));
+  if (provisional.length && !cache.items.length) cache = { at: Date.now(), items: provisional };
+  const pages = await pool(entries, 16, async entry => {
     let item = null;
     try { item = parsePage(entry.slug, await getText(`${SITE}/filmes-e-series/${entry.slug}`)); }
     catch (e) { /* fall back to listing data */ }
@@ -140,7 +173,7 @@ async function loadItems() {
     return item;
   });
   const items = pages.filter(Boolean);
-  await pool(items, 6, async item => {
+  await pool(items, 10, async item => {
     const mapped = await tmdbImdb(item);
     item.id = (mapped && mapped.imdb) || ('tvcine:' + item.slug);
     if (mapped && mapped.poster && !item.poster) item.poster = mapped.poster;
@@ -162,7 +195,7 @@ const metaPreview = it => ({ id: it.id, type: it.type, name: it.title,
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
-  const send = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }); res.end(JSON.stringify(body)); };
+  const send = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': code === 200 ? 'public, max-age=300, stale-while-revalidate=3600' : 'no-store' }); res.end(JSON.stringify(body)); };
   try {
     if (url.pathname === '/' || url.pathname === '/health')
       return send(200, { ok: true, service: 'TVCine+', items: cache.items.length,
