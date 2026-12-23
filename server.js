@@ -16,7 +16,7 @@ let cache = { at: 0, items: [] };
 let inflight = null;
 
 const manifest = {
-  id: 'org.tvcine.plus.estreias', version: '0.1.3', name: 'TVCine+',
+  id: 'org.tvcine.plus.estreias', version: '0.1.4', name: 'TVCine+',
   description: 'Estreias e novidades dos Canais TVCine / TVCine+, atualizado automaticamente',
   resources: ['catalog', 'meta'], types: ['movie', 'series'],
   idPrefixes: ['tt', 'tvcine:'],
@@ -122,7 +122,7 @@ async function tmdbImdb(item) {
     if (!hit) return null;
     const r2 = await fetch(`https://api.themoviedb.org/3/${kind}/${hit.id}/external_ids?api_key=${key}`, { signal: AbortSignal.timeout(8000) });
     const imdb = r2.ok ? (await r2.json()).imdb_id : null;
-    return { imdb: imdb || null,
+    return { imdb: imdb || null, tmdbId: hit.id,
       poster: hit.poster_path ? 'https://image.tmdb.org/t/p/w500' + hit.poster_path : null,
       background: hit.backdrop_path ? 'https://image.tmdb.org/t/p/w1280' + hit.backdrop_path : null };
   } catch (e) { return null; }
@@ -183,6 +183,7 @@ async function doLoadItems() {
   await pool(items, 10, async item => {
     const mapped = await tmdbImdb(item);
     item.id = (mapped && mapped.imdb) || ('tvcine:' + item.slug);
+    if (mapped && mapped.tmdbId) item.tmdbId = mapped.tmdbId;
     if (mapped && mapped.poster && !item.poster) item.poster = mapped.poster;
     if (mapped && mapped.background) item.background = mapped.background;
   });
@@ -194,6 +195,38 @@ async function doLoadItems() {
   return cache.items;
 }
 
+// Series meta had NO videos: opening a series gave no episodes to pick,
+// so stream/subtitle addons never got an episode id. Build episodes from
+// TMDB seasons when mapped; fall back to the season in the slug/title.
+const videosCache = new Map();
+async function seriesVideos(it) {
+  if (videosCache.has(it.id)) return videosCache.get(it.id);
+  let videos;
+  const key = process.env.TMDB_API_KEY;
+  if (key && it.tmdbId) {
+    try {
+      const r = await fetch(`https://api.themoviedb.org/3/tv/${it.tmdbId}?api_key=${key}&language=pt-PT`, { signal: AbortSignal.timeout(8000) });
+      if (r.ok) {
+        const d = await r.json(); videos = [];
+        for (const s of d.seasons || []) {
+          if (!s.season_number || !s.episode_count) continue;
+          for (let ep = 1; ep <= s.episode_count && videos.length < 2500; ep++)
+            videos.push({ id: `${it.id}:${s.season_number}:${ep}`, title: `Episódio ${ep}`,
+              season: s.season_number, episode: ep,
+              released: s.air_date ? s.air_date + 'T00:00:00.000Z' : undefined });
+        }
+        if (!videos.length) videos = undefined;
+      }
+    } catch (e) { /* fall through */ }
+  }
+  if (!videos && it.id.startsWith('tt')) {
+    const season = +((it.slug.match(/-t(\d+)(?:-|$)/) || it.title.match(/\bT(\d+)\s*$/i) || [])[1] || 1);
+    videos = Array.from({ length: 30 }, (_, i) => ({ id: `${it.id}:${season}:${i + 1}`,
+      title: `Episódio ${i + 1}`, season, episode: i + 1 }));
+  }
+  videosCache.set(it.id, videos);
+  return videos;
+}
 const metaPreview = it => ({ id: it.id, type: it.type, name: it.title,
   poster: it.poster, posterShape: 'poster', background: it.background,
   description: it.description, releaseInfo: it.year ? String(it.year) : undefined,
@@ -240,6 +273,7 @@ const server = http.createServer(async (req, res) => {
       const it = items.find(x => x.id === decodeURIComponent(m[2]));
       if (!it) return send(404, { meta: null });
       return send(200, { meta: { ...metaPreview(it), type: it.type,
+        videos: it.type === 'series' ? await seriesVideos(it) : undefined,
         cast: it.cast, director: it.director,
         description: [it.description,
           it.channels ? 'Canais: ' + it.channels.join(', ') : null].filter(Boolean).join('\n\n') || undefined } });
