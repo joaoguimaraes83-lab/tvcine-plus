@@ -22,14 +22,14 @@ let lastAttempt = 0;
 let lastError = null;
 
 const manifest = {
-  id: 'org.tvcine.plus.estreias', version: '0.1.5', name: 'TVCine+',
+  id: 'org.tvcine.plus.estreias', version: '0.1.6', name: 'TVCine+',
   description: 'Estreias e novidades dos Canais TVCine / TVCine+, atualizado automaticamente',
   resources: ['catalog', 'meta'], types: ['movie', 'series'],
   idPrefixes: ['tt', 'tvcine:'],
   catalogs: [
-    { type: 'movie', id: 'tvcine-estreias', name: 'TVCine+ Estreias', extra: [{ name: 'genre', isRequired: false }, { name: 'skip', isRequired: false }] },
-    { type: 'movie', id: 'tvcine-filmes', name: 'TVCine+ Filmes', extra: [{ name: 'genre', isRequired: false }, { name: 'skip', isRequired: false }] },
-    { type: 'series', id: 'tvcine-series', name: 'TVCine+ Séries', extra: [{ name: 'genre', isRequired: false }, { name: 'skip', isRequired: false }] },
+    { type: 'movie', id: 'tvcine-estreias', name: 'TVCine+ Estreias', extra: [{ name: 'skip', isRequired: false }] },
+    { type: 'movie', id: 'tvcine-filmes', name: 'TVCine+ Filmes', extra: [{ name: 'skip', isRequired: false }] },
+    { type: 'series', id: 'tvcine-series', name: 'TVCine+ Séries', extra: [{ name: 'skip', isRequired: false }] },
   ],
   behaviorHints: { configurable: false },
 };
@@ -288,7 +288,7 @@ async function seriesVideos(it) {
       }
     } catch (e) { /* fall through */ }
   }
-  if (!videos && it.id.startsWith('tt')) {
+  if (!videos) {
     const season = +((it.slug.match(/-t(\d+)(?:-|$)/) || it.title.match(/\bT(\d+)\s*$/i) || [])[1] || 1);
     videos = Array.from({ length: 30 }, (_, i) => ({ id: `${it.id}:${season}:${i + 1}`,
       title: `Episódio ${i + 1}`, season, episode: i + 1 }));
@@ -314,12 +314,12 @@ for (const name of ['icon.png', 'tile.webp']) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const send = (code, body) => {
+  const send = (code, body, cacheCtl) => {
     if (res.headersSent || res.writableEnded) return;
     const payload = JSON.stringify(body);
     res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*',
       'X-Content-Type-Options': 'nosniff',
-      'Cache-Control': code === 200 ? 'public, max-age=300, stale-while-revalidate=3600' : 'no-store' });
+      'Cache-Control': cacheCtl || (code === 200 ? 'public, max-age=300, stale-while-revalidate=3600' : 'no-store') });
     res.end(req.method === 'HEAD' ? undefined : payload);
   };
   try {
@@ -358,7 +358,7 @@ const server = http.createServer(async (req, res) => {
       if (m[2] === 'tvcine-series') items = items.filter(i => i.type === 'series');
       // estreias: everything recent, movies first in a movie catalog
       if (m[2] === 'tvcine-estreias') items = items.filter(i => i.type === 'movie').slice(0, 30);
-      return send(200, { metas: items.slice(skip, skip + 100).map(metaPreview) });
+      return send(200, { metas: items.slice(skip, skip + 100).map(metaPreview) }, cache.at ? undefined : 'no-store');
     }
     m = url.pathname.match(/^\/meta\/(movie|series)\/(.{1,128})\.json$/);
     if (m) {
@@ -371,7 +371,8 @@ const server = http.createServer(async (req, res) => {
         videos: it.type === 'series' ? await seriesVideos(it) : undefined,
         cast: it.cast, director: it.director,
         description: [it.description,
-          it.channels ? 'Canais: ' + it.channels.join(', ') : null].filter(Boolean).join('\n\n') || undefined } });
+          it.channels ? 'Canais: ' + it.channels.join(', ') : null].filter(Boolean).join('\n\n') || undefined } },
+        cache.at ? undefined : 'no-store');
     }
     send(404, { error: 'not found' });
   } catch (e) { console.log(e); send(500, { error: 'internal error' }); }
