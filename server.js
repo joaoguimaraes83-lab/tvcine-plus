@@ -8,15 +8,21 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const PORT = process.env.PORT || 7000;
+const crypto = require('crypto');
+// A non-numeric PORT would make listen() open a unix socket instead of TCP.
+const PORT = /^\d+$/.test(process.env.PORT || '') ? +process.env.PORT : 7000;
 const SITE = 'https://www.tvcine.pt';
 const TTL = 12 * 60 * 60 * 1000;
+const RETRY_MS = 5 * 60 * 1000; // min gap between refresh attempts (backoff)
+const NEGATIVE_MS = 60 * 1000;  // fail fast instead of hammering a down upstream
 const MAX_ITEMS = 100;
 let cache = { at: 0, items: [] };
 let inflight = null;
+let lastAttempt = 0;
+let lastError = null;
 
 const manifest = {
-  id: 'org.tvcine.plus.estreias', version: '0.1.4', name: 'TVCine+',
+  id: 'org.tvcine.plus.estreias', version: '0.1.5', name: 'TVCine+',
   description: 'Estreias e novidades dos Canais TVCine / TVCine+, atualizado automaticamente',
   resources: ['catalog', 'meta'], types: ['movie', 'series'],
   idPrefixes: ['tt', 'tvcine:'],
@@ -27,11 +33,13 @@ const manifest = {
   ],
   behaviorHints: { configurable: false },
 };
+const CATALOG_TYPE = { 'tvcine-estreias': 'movie', 'tvcine-filmes': 'movie', 'tvcine-series': 'series' };
 
 const decode = s => (s || '')
-  .replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, "'")
+  .replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, "'")
   .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&nbsp;/g, ' ')
-  .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n)).trim();
+  .replace(/&#(\d+);/g, (_, n) => { const c = +n; return c > 0 && c <= 0x10FFFF ? String.fromCodePoint(c) : ''; })
+  .replace(/&amp;/g, '&').trim();
 const stripTags = s => decode((s || '').replace(/<script[\s\S]*?<\/script>/gi, ' ')
   .replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '));
 const metaTag = (html, prop) => {
@@ -39,12 +47,52 @@ const metaTag = (html, prop) => {
     || html.match(new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${prop}["']`, 'i'));
   return m ? decode(m[1]) : '';
 };
-const HEADERS = { 'User-Agent': 'Mozilla/5.0 (compatible; TVCinePlusEstreias/0.1)', 'Accept-Language': 'pt-PT' };
+// Only http(s) image URLs reach clients (blocks javascript:/data: posters).
+const safeImg = p => {
+  if (!p || typeof p !== 'string') return undefined;
+  try {
+    const u = new URL(p.startsWith('//') ? 'https:' + p : p, SITE);
+    return (u.protocol === 'https:' || u.protocol === 'http:') ? u.href : undefined;
+  } catch (e) { return undefined; }
+};
+const HEADERS = { 'User-Agent': 'Mozilla/5.0 (compatible; TVCinePlusEstreias/0.1.5)', 'Accept-Language': 'pt-PT' };
+
+// Fetch with a hard size cap and redirect host allowlist: an upstream that
+// returns a huge body (or redirects elsewhere) must not OOM / SSRF us.
+async function fetchCapped(url, { headers, timeout = 10000, maxBytes = 3 * 1024 * 1024, hosts } = {}) {
+  let current = url;
+  for (let hop = 0; hop <= 3; hop++) {
+    const u = new URL(current);
+    if (u.protocol !== 'https:' || (hosts && !hosts.includes(u.hostname)))
+      throw new Error('blocked upstream host ' + u.hostname);
+    const r = await fetch(u, { headers, redirect: 'manual', signal: AbortSignal.timeout(timeout) });
+    if (r.status >= 300 && r.status < 400 && r.headers.get('location')) {
+      await r.body?.cancel().catch(() => {});
+      current = new URL(r.headers.get('location'), u).href;
+      continue;
+    }
+    if (!r.ok) { await r.body?.cancel().catch(() => {}); return { ok: false, status: r.status, text: '' }; }
+    const len = +(r.headers.get('content-length') || 0);
+    if (len > maxBytes) { await r.body?.cancel().catch(() => {}); throw new Error('upstream body too large'); }
+    const reader = r.body.getReader();
+    const chunks = []; let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > maxBytes) { await reader.cancel().catch(() => {}); throw new Error('upstream body too large'); }
+      chunks.push(value);
+    }
+    return { ok: true, status: r.status, text: Buffer.concat(chunks).toString('utf8') };
+  }
+  throw new Error('too many upstream redirects');
+}
+const tmdbPath = p => typeof p === 'string' && /^\/[\w.\-]+$/.test(p) ? p : null;
 
 async function getText(url) {
-  const r = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(12000) });
-  if (!r.ok) throw new Error(url + ' -> ' + r.status);
-  return r.text();
+  const r = await fetchCapped(url, { headers: HEADERS, timeout: 10000, hosts: ['www.tvcine.pt', 'tvcine.pt'] });
+  if (!r.ok) throw new Error(new URL(url).pathname + ' -> ' + r.status);
+  return r.text;
 }
 
 // Discovery from public pages: homepage highlights (current premieres) first,
@@ -52,24 +100,25 @@ async function getText(url) {
 // (tvcine.pt/sitemap.xml currently returns 500 on their server.)
 async function discover() {
   const entries = [];
-  const seen = new Set();
   const bySlug = new Map();
   const add = e => {
     if (!e.slug) return;
     const prev = bySlug.get(e.slug);
     if (prev) { if (!prev.title && e.title) prev.title = e.title; if (!prev.poster && e.poster) prev.poster = e.poster; return; }
-    seen.add(e.slug); bySlug.set(e.slug, e); entries.push(e);
+    bySlug.set(e.slug, e); entries.push(e);
   };
-  const [home, listing] = await Promise.all([
-    getText(SITE + '/').catch(e => { console.log('home', e.message); return ''; }),
-    getText(SITE + '/filmes-e-series'),
-  ]);
+  // Partial failure is fine: homepage alone or listing alone still works.
+  const settled = await Promise.allSettled([getText(SITE + '/'), getText(SITE + '/filmes-e-series')]);
+  settled.forEach(s => { if (s.status === 'rejected') console.log('discover', s.reason.message); });
+  const home = settled[0].status === 'fulfilled' ? settled[0].value : '';
+  const listing = settled[1].status === 'fulfilled' ? settled[1].value : '';
+  if (!home && !listing) throw settled[1].reason || settled[0].reason;
   for (const m of home.matchAll(/\/filmes-e-series\/([a-z0-9\-]+)/gi))
-    add({ slug: m[1], highlight: true });
+    add({ slug: m[1].toLowerCase(), highlight: true });
   for (const m of listing.matchAll(/href="\/filmes-e-series\/([a-z0-9\-]+)"[^>]*>\s*<img[^>]+data-src="([^"]+)"[^>]*>\s*<p[^>]*>\s*([^<]+)/gi))
-    add({ slug: m[1], poster: decode(m[2]), title: decode(m[3]).replace(/\s+/g, ' ').trim() });
+    add({ slug: m[1].toLowerCase(), poster: safeImg(decode(m[2])), title: decode(m[3]).replace(/\s+/g, ' ').trim().slice(0, 300) });
   for (const m of listing.matchAll(/\/filmes-e-series\/([a-z0-9\-]+)/gi))
-    add({ slug: m[1] });
+    add({ slug: m[1].toLowerCase() });
   return entries.slice(0, MAX_ITEMS);
 }
 
@@ -77,10 +126,11 @@ function parsePage(slug, html) {
   const text = stripTags(html);
   let title = metaTag(html, 'og:title').replace(/^TVCine\s*\|\s*/i, '').trim();
   if (!title) title = decode((html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || [])[1] || '').replace(/<[^>]+>/g, '');
-  title = title.replace(/\s+/g, ' ').trim();
+  title = title.replace(/\s+/g, ' ').trim().slice(0, 300);
   if (!title) return null;
-  const poster = metaTag(html, 'og:image');
+  const poster = safeImg(metaTag(html, 'og:image'));
   const yearM = text.match(/\((19|20)\d{2}\)/);
+  const year = yearM ? +yearM[0].slice(1, 5) : undefined;
   const runM = text.match(/\b(\d{2,3})\s*m\b/);
   const genreM = text.match(/\b\d{2,3}\s*m\s+([A-ZÀ-Ú][A-Za-zÀ-ú ]{2,30}?)\s*(?:\(|\d{4}|Sinopse)/);
   const synM = text.match(/Sinopse:\s*(.+?)(?:Realizador:|Atores:|Classificação|Sem exibições|Exibições|Relacionados|$)/i);
@@ -88,15 +138,16 @@ function parsePage(slug, html) {
   const castM = text.match(/Atores:\s*(.+?)(?:Classificação|Sem exibições|Relacionados|$)/i);
   const channels = [...new Set([...text.matchAll(/TVCine\s+(Top|Edition|Emotion|Action)/gi)].map(m => 'TVCine ' + m[1]))];
   const isSeries = /-t\d+($|-)/.test(slug) || /\bTemporada\b|\bminissérie\b/i.test(text.slice(0, 4000));
+  const list = (m, max) => m ? m[1].split(',').map(s => s.trim().slice(0, 120)).filter(Boolean).slice(0, max) : undefined;
   return {
     slug, title, type: isSeries ? 'series' : 'movie',
     poster: poster || undefined,
-    description: synM ? synM[1].trim() : (metaTag(html, 'og:description') || undefined),
-    year: yearM ? +yearM[0].slice(1, 5) : undefined,
+    description: synM ? synM[1].trim().slice(0, 2000) : (metaTag(html, 'og:description').slice(0, 2000) || undefined),
+    year: year >= 1900 && year <= 2100 ? year : undefined,
     runtime: runM ? runM[1] + ' min' : undefined,
     genres: genreM ? [genreM[1].trim()] : undefined,
-    director: dirM ? dirM[1].split(',').map(s => s.trim()).filter(Boolean) : undefined,
-    cast: castM ? castM[1].split(',').map(s => s.trim()).filter(Boolean).slice(0, 12) : undefined,
+    director: list(dirM, 10),
+    cast: list(castM, 12),
     channels: channels.length ? channels : undefined,
     hasShowtimes: !/Sem exibições previstas/i.test(text),
   };
@@ -112,19 +163,20 @@ async function tmdbImdb(item) {
     const clean = item.title.replace(/\s+T\d+\s*$/i, '').replace(/\s*\(\d{4}\)\s*$/, '').trim();
     const q = encodeURIComponent(clean);
     const yr = item.year ? (kind === 'movie' ? `&year=${item.year}` : `&first_air_date_year=${item.year}`) : '';
-    let r = await fetch(`https://api.themoviedb.org/3/search/${kind}?api_key=${key}&query=${q}${yr}&language=pt-PT`, { signal: AbortSignal.timeout(8000) });
-    if (!r.ok) return null;
-    let hit = ((await r.json()).results || [])[0];
-    if (!hit && yr) { // year may be the season year, not first-air year
-      r = await fetch(`https://api.themoviedb.org/3/search/${kind}?api_key=${key}&query=${q}&language=pt-PT`, { signal: AbortSignal.timeout(8000) });
-      if (r.ok) hit = ((await r.json()).results || [])[0];
-    }
-    if (!hit) return null;
-    const r2 = await fetch(`https://api.themoviedb.org/3/${kind}/${hit.id}/external_ids?api_key=${key}`, { signal: AbortSignal.timeout(8000) });
-    const imdb = r2.ok ? (await r2.json()).imdb_id : null;
-    return { imdb: imdb || null, tmdbId: hit.id,
-      poster: hit.poster_path ? 'https://image.tmdb.org/t/p/w500' + hit.poster_path : null,
-      background: hit.backdrop_path ? 'https://image.tmdb.org/t/p/w1280' + hit.backdrop_path : null };
+    const opts = { timeout: 5000, maxBytes: 1024 * 1024, hosts: ['api.themoviedb.org'] };
+    const search = async extra => {
+      const r = await fetchCapped(`https://api.themoviedb.org/3/search/${kind}?api_key=${encodeURIComponent(key)}&query=${q}${extra}&language=pt-PT`, opts);
+      return r.ok ? (JSON.parse(r.text).results || [])[0] : null;
+    };
+    let hit = await search(yr);
+    if (!hit && yr) hit = await search(''); // year may be the season year, not first-air year
+    if (!hit || !Number.isInteger(hit.id)) return null;
+    const r2 = await fetchCapped(`https://api.themoviedb.org/3/${kind}/${hit.id}/external_ids?api_key=${encodeURIComponent(key)}`, opts);
+    const imdb = r2.ok ? JSON.parse(r2.text).imdb_id : null;
+    const poster = tmdbPath(hit.poster_path), background = tmdbPath(hit.backdrop_path);
+    return { imdb: /^tt\d{5,}$/.test(imdb || '') ? imdb : null, tmdbId: hit.id,
+      poster: poster ? 'https://image.tmdb.org/t/p/w500' + poster : null,
+      background: background ? 'https://image.tmdb.org/t/p/w1280' + background : null };
   } catch (e) { return null; }
 }
 
@@ -141,11 +193,13 @@ async function loadItems() {
   // Serve stale cache instantly, refresh in background; share one in-flight load
   // (warmup + first catalog request used to scrape all 100 pages twice).
   if (cache.items.length) {
-    if (Date.now() - cache.at >= TTL && !inflight)
+    if (Date.now() - cache.at >= TTL && !inflight && Date.now() - lastAttempt >= RETRY_MS)
       refreshItems().catch(e => console.log('refresh', e.message));
     return cache.items;
   }
+  if (lastError && Date.now() - lastAttempt < NEGATIVE_MS) throw lastError;
   const p = refreshItems();
+  p.catch(() => {}); // provisional path below may return before p settles
   // Don't wait for full enrichment: return as soon as the provisional
   // listing catalog exists (enrichment keeps running in background).
   while (!cache.items.length && inflight) await new Promise(r => setTimeout(r, 100));
@@ -154,18 +208,25 @@ async function loadItems() {
 }
 function refreshItems() {
   if (inflight) return inflight;
-  inflight = doLoadItems().finally(() => { inflight = null; });
+  lastAttempt = Date.now();
+  inflight = doLoadItems()
+    .then(items => { lastError = null; return items; })
+    .catch(e => { lastError = e; throw e; })
+    .finally(() => { inflight = null; });
   return inflight;
 }
 async function doLoadItems() {
   const entries = await discover();
+  if (!entries.length) throw new Error('TVCine returned no entries'); // keep old cache
   // Phase 1: serve the listing (title+poster) immediately instead of making
   // the first catalog wait ~13s for 100 page fetches; enrichment swaps in.
+  // at stays 0 so a failed enrichment retries after backoff instead of
+  // pinning the provisional catalog for the full 12h TTL.
   const provisional = entries.filter(e => e.title).map(e => ({
     slug: e.slug, title: e.title, poster: e.poster, highlight: e.highlight,
     type: /-t\d+($|-)/.test(e.slug) ? 'series' : 'movie', id: 'tvcine:' + e.slug,
   }));
-  if (provisional.length && !cache.items.length) cache = { at: Date.now(), items: provisional };
+  if (provisional.length && !cache.items.length) cache = { at: 0, items: provisional };
   const pages = await pool(entries, 16, async entry => {
     let item = null;
     try { item = parsePage(entry.slug, await getText(`${SITE}/filmes-e-series/${entry.slug}`)); }
@@ -180,14 +241,16 @@ async function doLoadItems() {
     return item;
   });
   const items = pages.filter(Boolean);
+  if (!items.length) throw new Error('TVCine pages yielded no items'); // provisional/old cache kept
+  const deadline = Date.now() + 90000; // enrichment must not block refresh forever
   await pool(items, 10, async item => {
-    const mapped = await tmdbImdb(item);
+    const mapped = Date.now() < deadline ? await tmdbImdb(item) : null;
     item.id = (mapped && mapped.imdb) || ('tvcine:' + item.slug);
     if (mapped && mapped.tmdbId) item.tmdbId = mapped.tmdbId;
     if (mapped && mapped.poster && !item.poster) item.poster = mapped.poster;
     if (mapped && mapped.background) item.background = mapped.background;
   });
-  if (items.length) cache = { at: Date.now(), items };
+  cache = { at: Date.now(), items };
   console.log('TVCine+ items loaded:', items.length,
     'filmes:', items.filter(i => i.type === 'movie').length,
     'series:', items.filter(i => i.type === 'series').length,
@@ -198,24 +261,30 @@ async function doLoadItems() {
 // Series meta had NO videos: opening a series gave no episodes to pick,
 // so stream/subtitle addons never got an episode id. Build episodes from
 // TMDB seasons when mapped; fall back to the season in the slug/title.
-const videosCache = new Map();
+// Cached with TTL + size cap; failures/fallbacks expire sooner so a
+// transient TMDB error is not pinned until restart.
+const videosCache = new Map(); // id -> { at, ttl, videos }
 async function seriesVideos(it) {
-  if (videosCache.has(it.id)) return videosCache.get(it.id);
+  const hit = videosCache.get(it.id);
+  if (hit && Date.now() - hit.at < hit.ttl) return hit.videos;
   let videos;
+  let ttl = 60 * 60 * 1000; // fallback/failure: retry in 1h
   const key = process.env.TMDB_API_KEY;
-  if (key && it.tmdbId) {
+  if (key && Number.isInteger(it.tmdbId)) {
     try {
-      const r = await fetch(`https://api.themoviedb.org/3/tv/${it.tmdbId}?api_key=${key}&language=pt-PT`, { signal: AbortSignal.timeout(8000) });
+      const r = await fetchCapped(`https://api.themoviedb.org/3/tv/${it.tmdbId}?api_key=${encodeURIComponent(key)}&language=pt-PT`,
+        { timeout: 5000, maxBytes: 1024 * 1024, hosts: ['api.themoviedb.org'] });
       if (r.ok) {
-        const d = await r.json(); videos = [];
+        const d = JSON.parse(r.text); videos = [];
         for (const s of d.seasons || []) {
-          if (!s.season_number || !s.episode_count) continue;
-          for (let ep = 1; ep <= s.episode_count && videos.length < 2500; ep++)
+          if (!Number.isInteger(s.season_number) || s.season_number < 1 || s.season_number > 100) continue;
+          if (!Number.isInteger(s.episode_count) || s.episode_count < 1) continue;
+          const released = /^\d{4}-\d{2}-\d{2}$/.test(s.air_date || '') ? s.air_date + 'T00:00:00.000Z' : undefined;
+          for (let ep = 1; ep <= Math.min(s.episode_count, 500) && videos.length < 2500; ep++)
             videos.push({ id: `${it.id}:${s.season_number}:${ep}`, title: `Episódio ${ep}`,
-              season: s.season_number, episode: ep,
-              released: s.air_date ? s.air_date + 'T00:00:00.000Z' : undefined });
+              season: s.season_number, episode: ep, released });
         }
-        if (!videos.length) videos = undefined;
+        if (videos.length) ttl = 24 * 60 * 60 * 1000; else videos = undefined;
       }
     } catch (e) { /* fall through */ }
   }
@@ -224,7 +293,8 @@ async function seriesVideos(it) {
     videos = Array.from({ length: 30 }, (_, i) => ({ id: `${it.id}:${season}:${i + 1}`,
       title: `Episódio ${i + 1}`, season, episode: i + 1 }));
   }
-  videosCache.set(it.id, videos);
+  if (videosCache.size >= 200) videosCache.delete(videosCache.keys().next().value);
+  videosCache.set(it.id, { at: Date.now(), ttl, videos });
   return videos;
 }
 const metaPreview = it => ({ id: it.id, type: it.type, name: it.title,
@@ -233,33 +303,56 @@ const metaPreview = it => ({ id: it.id, type: it.type, name: it.title,
   genres: it.genres, runtime: it.runtime,
   links: [{ name: 'TVCine', category: 'TVCine', url: `${SITE}/filmes-e-series/${it.slug}` }] });
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://x');
-  const send = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': code === 200 ? 'public, max-age=300, stale-while-revalidate=3600' : 'no-store' }); res.end(JSON.stringify(body)); };
+// Static tiles read once at startup (was: sync 647KB read per request).
+const STATIC = {};
+for (const name of ['icon.png', 'tile.webp']) {
   try {
+    const buf = fs.readFileSync(path.join(__dirname, name));
+    STATIC['/' + name] = { buf, etag: '"' + crypto.createHash('sha1').update(buf).digest('hex') + '"',
+      type: name.endsWith('.png') ? 'image/png' : 'image/webp' };
+  } catch (e) { /* tile absent: route 404s */ }
+}
+
+const server = http.createServer(async (req, res) => {
+  const send = (code, body) => {
+    if (res.headersSent || res.writableEnded) return;
+    const payload = JSON.stringify(body);
+    res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': code === 200 ? 'public, max-age=300, stale-while-revalidate=3600' : 'no-store' });
+    res.end(req.method === 'HEAD' ? undefined : payload);
+  };
+  try {
+    const url = new URL(req.url, 'http://x');
     if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,HEAD,OPTIONS', 'Access-Control-Allow-Headers': '*' }); return res.end(); }
+    if (req.method !== 'GET' && req.method !== 'HEAD') return send(405, { error: 'method not allowed' });
     if (url.pathname === '/' || url.pathname === '/health')
       return send(200, { ok: true, service: 'TVCine+', items: cache.items.length,
         updatedAt: cache.at ? new Date(cache.at).toISOString() : null,
         tmdbConfigured: Boolean(process.env.TMDB_API_KEY) });
     if (url.pathname === '/manifest.json') {
-      const base = `https://${req.headers.host}`;
-      return send(200, { ...manifest, logo: base + '/icon.png', background: base + '/tile.webp' });
+      // Host header is client-controlled: only reflect a plain hostname.
+      const host = req.headers.host || '';
+      const base = /^[a-z0-9.-]+(:\d+)?$/i.test(host) ? `https://${host}` : null;
+      return send(200, base ? { ...manifest, logo: base + '/icon.png', background: base + '/tile.webp' } : manifest);
     }
-    if (url.pathname === '/icon.png' || url.pathname === '/tile.webp') {
-      const file = path.join(__dirname, url.pathname.slice(1));
-      if (fs.existsSync(file)) {
-        res.writeHead(200, { 'Content-Type': url.pathname.endsWith('.png') ? 'image/png' : 'image/webp',
-          'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=86400' });
-        return res.end(fs.readFileSync(file));
+    if (STATIC[url.pathname]) {
+      const file = STATIC[url.pathname];
+      if (req.headers['if-none-match'] === file.etag) {
+        res.writeHead(304, { 'Access-Control-Allow-Origin': '*', ETag: file.etag, 'Cache-Control': 'public, max-age=86400' });
+        return res.end();
       }
-      return send(404, { error: 'not found' });
+      res.writeHead(200, { 'Content-Type': file.type, 'Access-Control-Allow-Origin': '*',
+        'X-Content-Type-Options': 'nosniff', ETag: file.etag, 'Cache-Control': 'public, max-age=86400' });
+      return res.end(req.method === 'HEAD' ? undefined : file.buf);
     }
     // Nuvio appends extras: /catalog/movie/<id>/genre=...json or skip=100.json
     let m = url.pathname.match(/^\/catalog\/(movie|series)\/(tvcine-estreias|tvcine-filmes|tvcine-series)(?:\/([^/]+))?\.json$/);
     if (m) {
-      const extra = decodeURIComponent(m[3] || '');
-      const skip = +(extra.match(/skip=(\d+)/) || [])[1] || 0;
+      if (CATALOG_TYPE[m[2]] !== m[1]) return send(404, { error: 'not found' });
+      let extra = '';
+      try { extra = decodeURIComponent(m[3] || ''); } catch (e) { return send(400, { error: 'bad request' }); }
+      const skip = Math.min(+(extra.match(/skip=(\d{1,6})/) || [])[1] || 0, 10000);
       let items = await loadItems();
       if (m[2] === 'tvcine-filmes') items = items.filter(i => i.type === 'movie');
       if (m[2] === 'tvcine-series') items = items.filter(i => i.type === 'series');
@@ -267,11 +360,13 @@ const server = http.createServer(async (req, res) => {
       if (m[2] === 'tvcine-estreias') items = items.filter(i => i.type === 'movie').slice(0, 30);
       return send(200, { metas: items.slice(skip, skip + 100).map(metaPreview) });
     }
-    m = url.pathname.match(/^\/meta\/(movie|series)\/(.+)\.json$/);
+    m = url.pathname.match(/^\/meta\/(movie|series)\/(.{1,128})\.json$/);
     if (m) {
+      let id;
+      try { id = decodeURIComponent(m[2]); } catch (e) { return send(400, { error: 'bad request' }); }
       const items = await loadItems();
-      const it = items.find(x => x.id === decodeURIComponent(m[2]));
-      if (!it) return send(404, { meta: null });
+      const it = items.find(x => x.id === id);
+      if (!it || it.type !== m[1]) return send(404, { meta: null });
       return send(200, { meta: { ...metaPreview(it), type: it.type,
         videos: it.type === 'series' ? await seriesVideos(it) : undefined,
         cast: it.cast, director: it.director,
@@ -279,6 +374,13 @@ const server = http.createServer(async (req, res) => {
           it.channels ? 'Canais: ' + it.channels.join(', ') : null].filter(Boolean).join('\n\n') || undefined } });
     }
     send(404, { error: 'not found' });
-  } catch (e) { console.log(e); send(500, { error: String(e.message || e) }); }
+  } catch (e) { console.log(e); send(500, { error: 'internal error' }); }
 });
+server.headersTimeout = 15000;
+server.requestTimeout = 120000;
+server.keepAliveTimeout = 5000;
+server.maxConnections = 200;
+process.on('unhandledRejection', e => console.log('unhandledRejection', e && e.message));
+for (const sig of ['SIGTERM', 'SIGINT'])
+  process.on(sig, () => server.close(() => process.exit(0)));
 server.listen(PORT, () => { console.log('TVCine+ on', PORT); loadItems().catch(e => console.log('warmup', e.message)); });
