@@ -16,7 +16,7 @@ let cache = { at: 0, items: [] };
 let inflight = null;
 
 const manifest = {
-  id: 'org.tvcine.plus.estreias', version: '0.1.2', name: 'TVCine+',
+  id: 'org.tvcine.plus.estreias', version: '0.1.3', name: 'TVCine+',
   description: 'Estreias e novidades dos Canais TVCine / TVCine+, atualizado automaticamente',
   resources: ['catalog', 'meta'], types: ['movie', 'series'],
   idPrefixes: ['tt', 'tvcine:'],
@@ -231,7 +231,7 @@ const server = http.createServer(async (req, res) => {
       if (m[2] === 'tvcine-filmes') items = items.filter(i => i.type === 'movie');
       if (m[2] === 'tvcine-series') items = items.filter(i => i.type === 'series');
       // estreias: everything recent, movies first in a movie catalog
-      if (m[2] === 'tvcine-estreias') items = items.filter(i => i.type === 'movie');
+      if (m[2] === 'tvcine-estreias') items = items.filter(i => i.type === 'movie').slice(0, 30);
       return send(200, { metas: items.slice(skip, skip + 100).map(metaPreview) });
     }
     m = url.pathname.match(/^\/meta\/(movie|series)\/(.+)\.json$/);
