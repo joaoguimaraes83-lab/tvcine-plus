@@ -22,7 +22,7 @@ let lastAttempt = 0;
 let lastError = null;
 
 const manifest = {
-  id: 'org.tvcine.plus.estreias', version: '0.1.6', name: 'TVCine+',
+  id: 'org.tvcine.plus.estreias', version: '0.1.7', name: 'TVCine+',
   description: 'Estreias e novidades dos Canais TVCine / TVCine+, atualizado automaticamente',
   resources: ['catalog', 'meta'], types: ['movie', 'series'],
   idPrefixes: ['tt', 'tvcine:'],
@@ -174,7 +174,7 @@ async function tmdbImdb(item) {
     const r2 = await fetchCapped(`https://api.themoviedb.org/3/${kind}/${hit.id}/external_ids?api_key=${encodeURIComponent(key)}`, opts);
     const imdb = r2.ok ? JSON.parse(r2.text).imdb_id : null;
     const poster = tmdbPath(hit.poster_path), background = tmdbPath(hit.backdrop_path);
-    return { imdb: /^tt\d{5,}$/.test(imdb || '') ? imdb : null, tmdbId: hit.id,
+    return { imdb: /^tt\d{5,}$/.test(imdb || '') && !/^tt0+$/.test(imdb) ? imdb : null, tmdbId: hit.id,
       poster: poster ? 'https://image.tmdb.org/t/p/w500' + poster : null,
       background: background ? 'https://image.tmdb.org/t/p/w1280' + background : null };
   } catch (e) { return null; }
